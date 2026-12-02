@@ -1359,13 +1359,14 @@ async function downloadImage(url, timeoutMs = 12e4) {
   if (!res.ok) throw new Error(`\u4E0B\u8F7D\u56FE\u7247 HTTP ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
 }
-async function fetchModels({ baseUrl, apiKey, timeoutMs = 3e4 }) {
+async function fetchModels({ baseUrl, apiKey, timeoutMs = 3e4, url = "" }) {
   const base2 = String(baseUrl || "").replace(/\/+$/, "");
-  if (!base2) throw new Error("API \u5730\u5740\u672A\u914D\u7F6E");
+  if (!base2 && !url) throw new Error("API \u5730\u5740\u672A\u914D\u7F6E");
   if (!apiKey) throw new Error("\u5BC6\u94A5\u672A\u914D\u7F6E");
+  const target = url || `${base2}/models`;
   let res;
   try {
-    res = await fetch(`${base2}/models`, {
+    res = await fetch(target, {
       headers: { Authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(timeoutMs)
     });
@@ -1381,6 +1382,154 @@ async function fetchModels({ baseUrl, apiKey, timeoutMs = 3e4 }) {
   } catch {
     throw new Error("\u6A21\u578B\u6E05\u5355\u54CD\u5E94\u65E0\u6CD5\u89E3\u6790");
   }
+}
+var OPENMEDIA_HOST = "amr-link.open-design.ai";
+var OPENMEDIA_PREFIX = "/api/v1/media";
+function isOpenMediaI2I(iface, images = []) {
+  if (!iface || iface.kind !== "cloud") return false;
+  const base2 = String(iface.baseUrl || "").toLowerCase();
+  if (!base2.includes(OPENMEDIA_HOST)) return false;
+  return Array.isArray(images) && images.length > 0;
+}
+function openMediaBase(baseUrl) {
+  let origin;
+  try {
+    origin = new URL(String(baseUrl)).origin;
+  } catch {
+    throw new Error(`OpenDesign API \u5730\u5740\u65E0\u6CD5\u89E3\u6790\uFF1A${baseUrl}`);
+  }
+  return origin + OPENMEDIA_PREFIX;
+}
+function randomIdem() {
+  return `od-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+async function requestOpenMediaI2I(opts, onProgress) {
+  const {
+    baseUrl,
+    apiKey,
+    model,
+    prompt,
+    images = [],
+    count = 1,
+    timeoutMs = GEN_TIMEOUT_MS
+  } = opts;
+  if (!apiKey) throw new Error("\u5BC6\u94A5\u672A\u914D\u7F6E");
+  const text = typeof prompt === "string" ? prompt.trim() : "";
+  if (!text) throw new Error("\u63D0\u793A\u8BCD\u4E0D\u80FD\u4E3A\u7A7A");
+  if (!Array.isArray(images) || !images.length) throw new Error("\u5B98\u65B9\u56FE\u751F\u56FE\u9700\u8981\u81F3\u5C11 1 \u5F20\u53C2\u8003\u56FE");
+  if (images.length > MAX_REFERENCES) throw new Error(`\u53C2\u8003\u56FE\u6700\u591A ${MAX_REFERENCES} \u5F20`);
+  const root = openMediaBase(baseUrl);
+  const trans = (label) => {
+    try {
+      const r = onProgress?.(label);
+      if (r && typeof r.then === "function") r.catch(() => {
+      });
+    } catch {
+    }
+  };
+  async function call(pathname, init = {}) {
+    const headers = { Authorization: `Bearer ${apiKey}`, ...init.headers || {} };
+    let res;
+    try {
+      res = await fetch(root + pathname, {
+        ...init,
+        headers,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch (err) {
+      if (err?.name === "TimeoutError" || err?.name === "AbortError") throw new Error("\u5B98\u65B9 i2i \u8BF7\u6C42\u8D85\u65F6");
+      throw new Error(`\u5B98\u65B9 i2i \u7F51\u7EDC\u9519\u8BEF\uFF1A${err?.message || err}`);
+    }
+    const bodyText = await res.text();
+    if (!res.ok) throw new Error(mapHttpError(res.status, "/images/edits", bodyText));
+    try {
+      return JSON.parse(bodyText);
+    } catch {
+      throw new Error(`\u5B98\u65B9 i2i \u54CD\u5E94\u4E0D\u662F JSON\uFF1A${bodyText.slice(0, 200)}`);
+    }
+  }
+  trans(`\u4E0A\u4F20\u53C2\u8003\u56FE\u5230 OpenDesign\uFF08${images.length} \u5F20\uFF09\u2026`);
+  const assetIds = [];
+  for (const [i, img] of images.entries()) {
+    const bytes = Buffer.isBuffer(img.bytes) ? img.bytes : Buffer.from(img.bytes);
+    const mime = img.mime || mimeForName(img.name);
+    const up = await call("/uploads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mime_type: mime, size_bytes: bytes.length })
+    });
+    const assetId = up?.asset_id;
+    const uploadUrl = up?.upload_url;
+    if (!assetId || !uploadUrl) throw new Error(`\u53C2\u8003\u56FE ${i + 1} \u4E0A\u4F20\u7533\u8BF7\u7F3A\u5C11 asset_id/upload_url`);
+    let put;
+    try {
+      put = await fetch(uploadUrl, {
+        method: "PUT",
+        headers: { "Content-Type": mime },
+        body: bytes,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch (err) {
+      if (err?.name === "TimeoutError" || err?.name === "AbortError") throw new Error(`\u53C2\u8003\u56FE ${i + 1} \u4E0A\u4F20\u8D85\u65F6`);
+      throw new Error(`\u53C2\u8003\u56FE ${i + 1} \u4E0A\u4F20\u5931\u8D25\uFF1A${err?.message || err}`);
+    }
+    if (!put.ok) throw new Error(`\u53C2\u8003\u56FE ${i + 1} \u4E0A\u4F20\u5931\u8D25\uFF08HTTP ${put.status}\uFF09`);
+    const cm = await call(`/uploads/${assetId}/commit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    if (cm?.status !== "ready") throw new Error(`\u53C2\u8003\u56FE ${i + 1} \u63D0\u4EA4\u672A\u5B8C\u6210\uFF08status=${cm?.status || "\u672A\u77E5"}\uFF09`);
+    assetIds.push(assetId);
+  }
+  const n = Math.min(MAX_COUNT, Math.max(1, Math.round(Number(count) || 1)));
+  trans(`\u63D0\u4EA4\u5B98\u65B9 i2i\uFF08${n} \u5F20\uFF09\u2026`);
+  const taskIds = [];
+  for (let i = 0; i < n; i++) {
+    const ed = await call("/images/edits", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": randomIdem() },
+      body: JSON.stringify({ model, prompt: text, images: assetIds })
+    });
+    if (!ed?.task_id) throw new Error(`\u5B98\u65B9 i2i \u63D0\u4EA4\u672A\u8FD4\u56DE task_id\uFF1A${JSON.stringify(ed).slice(0, 200)}`);
+    taskIds.push(ed.task_id);
+  }
+  trans("\u7B49\u5F85\u5B98\u65B9 i2i \u751F\u6210\u2026");
+  const results = [];
+  const deadline = Date.now() + timeoutMs;
+  for (const taskId of taskIds) {
+    let final = null;
+    while (Date.now() < deadline) {
+      const t = await call(`/images/tasks/${taskId}`);
+      const st = t?.status;
+      if (st === "succeeded") {
+        final = t;
+        break;
+      }
+      if (st === "failed" || st === "cancelled") {
+        throw new Error(`\u5B98\u65B9 i2i \u4EFB\u52A1 ${taskId} ${st}\uFF1A${JSON.stringify(t).slice(0, 300)}`);
+      }
+      await new Promise((res) => setTimeout(res, 3e3));
+    }
+    if (!final) throw new Error(`\u5B98\u65B9 i2i \u4EFB\u52A1 ${taskId} \u8F6E\u8BE2\u8D85\u65F6\uFF08${Math.round(timeoutMs / 1e3)}s\uFF09`);
+    const assets = Array.isArray(final.assets) ? final.assets : [];
+    if (!assets.length) throw new Error(`\u5B98\u65B9 i2i \u4EFB\u52A1 ${taskId} \u6210\u529F\u540E\u6CA1\u6709 assets`);
+    for (const a of assets) {
+      if (!a?.url) continue;
+      results.push(await downloadImage(a.url, timeoutMs));
+    }
+  }
+  if (!results.length) throw new Error("\u5B98\u65B9 i2i \u6CA1\u6709\u53EF\u4E0B\u8F7D\u7684\u6210\u54C1");
+  return {
+    endpoint: "openmedia:/images/edits",
+    requestedSize: validateSize(opts.size),
+    results: results.map((bytes) => ({ bytes, mode: "url" })),
+    usage: null,
+    warnings: ["\u5B98\u65B9 Media API \u51FA\u56FE\u5C3A\u5BF8\u7531\u6A21\u578B\u51B3\u5B9A\uFF0C\u672A\u505A\u88C1\u5207"],
+    model,
+    prompt: text,
+    count: n
+  };
 }
 
 // ../../../../.config/openchamber/extensions/image-assets/源码/共享/工作流.js
@@ -1791,7 +1940,7 @@ async function generateCloud(opts, onProgress) {
   const { iface, apiKey, prompt, size, count, images, transparent } = opts;
   const model = typeof opts.model === "string" && opts.model.trim() ? opts.model.trim() : iface.defaultModel || "";
   if (!model) throw new Error(`\u63A5\u53E3\u300C${iface.name || iface.id}\u300D\u6CA1\u6709\u8BBE\u7F6E\u9ED8\u8BA4\u6A21\u578B\uFF1A\u8BF7\u5728\u9762\u677F\u91CC\u586B\u5199\uFF0C\u6216\u8C03\u7528\u65F6\u7528 model \u6307\u5B9A`);
-  const out = await requestImages({
+  const common = {
     baseUrl: iface.baseUrl,
     apiKey,
     model,
@@ -1801,7 +1950,8 @@ async function generateCloud(opts, onProgress) {
     images,
     transparent,
     timeoutMs: iface.timeoutMs || opts.timeoutMs
-  }, onProgress);
+  };
+  const out = isOpenMediaI2I(iface, images) ? await requestOpenMediaI2I(common, onProgress) : await requestImages(common, onProgress);
   return emptyResult({
     endpoint: out.endpoint,
     requestedSize: out.requestedSize,

@@ -6,7 +6,8 @@
 // 单次纪律：不做自动重试。所有失败都抛给人能看懂的错误，由上层包成结构化报告。
 
 import {
-  requestImages, validateSize, endpointFor, MAX_REFERENCES, MAX_COUNT,
+  requestImages, requestOpenMediaI2I, isOpenMediaI2I, openMediaModelsUrl,
+  validateSize, endpointFor, MAX_REFERENCES, MAX_COUNT,
 } from './生成.js'
 import { loadTemplate } from './工作流.js'
 import {
@@ -71,7 +72,7 @@ async function generateCloud(opts, onProgress) {
     ? opts.model.trim()
     : (iface.defaultModel || '')
   if (!model) throw new Error(`接口「${iface.name || iface.id}」没有设置默认模型：请在面板里填写，或调用时用 model 指定`)
-  const out = await requestImages({
+  const common = {
     baseUrl: iface.baseUrl,
     apiKey,
     model,
@@ -81,7 +82,12 @@ async function generateCloud(opts, onProgress) {
     images,
     transparent,
     timeoutMs: iface.timeoutMs || opts.timeoutMs,
-  }, onProgress)
+  }
+  // OpenDesign 官方 Media API 与 OpenAI 风格 /v1/images/edits 协议不兼容，
+  // 只有它 + 参考图时改道；t2i 与其他网关继续走原 requestImages。
+  const out = isOpenMediaI2I(iface, images)
+    ? await requestOpenMediaI2I(common, onProgress)
+    : await requestImages(common, onProgress)
   return emptyResult({
     endpoint: out.endpoint,
     requestedSize: out.requestedSize,
@@ -167,15 +173,24 @@ async function generateLocal(opts, onProgress) {
   })
 }
 
+/** 预检用的模型清单地址：官方 i2i 走 /api/v1/media/models，其余走 /v1/models。 */
+export function modelCatalogUrl(iface, images = []) {
+  if (isOpenMediaI2I(iface, images)) return openMediaModelsUrl(iface.baseUrl)
+  return ''
+}
+
 /** 面板/工具展示用的「这次会走哪个接口、哪个模板」。 */
 export function describeRoute(iface, extRoot, images, slot) {
   if (!iface) return { kind: '', summary: '未配置接口' }
   if (iface.kind === 'cloud') {
+    const official = isOpenMediaI2I(iface, images || [])
     return {
       kind: 'cloud',
       interfaceId: iface.id,
-      summary: `云端 ${iface.baseUrl} · ${iface.defaultModel || '未设默认模型'}`,
-      endpointFor: endpointFor(images || []),
+      summary: official
+        ? `云端 ${iface.baseUrl} · 官方 Media API i2i · ${iface.defaultModel || '未设默认模型'}`
+        : `云端 ${iface.baseUrl} · ${iface.defaultModel || '未设默认模型'}`,
+      endpointFor: official ? 'openmedia:/images/edits' : endpointFor(images || []),
     }
   }
   const picked = pickSlot(iface, images, slot)

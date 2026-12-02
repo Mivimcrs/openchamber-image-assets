@@ -55,18 +55,31 @@ function readU32(b, off) {
 
 // ---- 模型清单 ----
 
-/** GET /v1/models 响应（兼容 data 或 顶层数组）里是否包含模型 id */
-export function modelsInclude(payload, modelId) {
-  const list = Array.isArray(payload) ? payload : Array.isArray(payload?.data) ? payload.data : []
-  return list.some((m) => (typeof m === 'string' ? m : m?.id) === modelId)
+/** 把各类模型清单归一成 [{id, kind}]：/v1/models 的 data[]、官方 media 的 models[]、顶层数组 */
+export function normalizeModels(payload) {
+  const list = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload?.data) ? payload.data
+      : Array.isArray(payload?.models) ? payload.models : []
+  return list
+    .map((m) => {
+      if (typeof m === 'string') return { id: m, kind: '' }
+      const id = m?.id || m?.model || ''
+      return { id, kind: m?.kind || '' }
+    })
+    .filter((m) => typeof m.id === 'string' && m.id)
 }
 
-/** 从模型清单里挑出疑似图像模型 id */
+/** GET /v1/models 或官方 /api/v1/media/models 响应里是否包含模型 id */
+export function modelsInclude(payload, modelId) {
+  return normalizeModels(payload).some((m) => m.id === modelId)
+}
+
+/** 从模型清单里挑出疑似图像模型 id（兼容官方 kind:"image" 字段） */
 export function pickImageModels(payload) {
-  const list = Array.isArray(payload) ? payload : Array.isArray(payload?.data) ? payload.data : []
-  return list
-    .map((m) => (typeof m === 'string' ? m : m?.id))
-    .filter((id) => typeof id === 'string' && /image|flux|dall|imagine|sdxl|sd-|playground/i.test(id))
+  return normalizeModels(payload)
+    .filter((m) => m.kind === 'image' || /image|flux|dall|imagine|sdxl|sd-|playground/i.test(m.id))
+    .map((m) => m.id)
     .slice(0, 20)
 }
 

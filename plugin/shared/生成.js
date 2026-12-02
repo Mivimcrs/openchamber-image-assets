@@ -203,14 +203,15 @@ export async function downloadImage(url, timeoutMs = 120_000) {
   return Buffer.from(await res.arrayBuffer())
 }
 
-/** 只读拉模型清单（不耗生成额度）。 */
-export async function fetchModels({ baseUrl, apiKey, timeoutMs = 30_000 }) {
+/** 只读拉模型清单（不耗生成额度）。url 可覆盖默认地址（官方 media 用 /api/v1/media/models）。 */
+export async function fetchModels({ baseUrl, apiKey, timeoutMs = 30_000, url = '' }) {
   const base = String(baseUrl || '').replace(/\/+$/, '')
-  if (!base) throw new Error('API 地址未配置')
+  if (!base && !url) throw new Error('API 地址未配置')
   if (!apiKey) throw new Error('密钥未配置')
+  const target = url || `${base}/models`
   let res
   try {
-    res = await fetch(`${base}/models`, {
+    res = await fetch(target, {
       headers: { Authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(timeoutMs),
     })
@@ -234,4 +235,164 @@ export function failureReport(stage, detail) {
     `生图失败（阶段：${stage}）：${detail}`,
     '单次请求纪律：不要自动重试。请把失败原因报告给用户，经用户确认后再重新调用本工具；重发前先复述将要使用的模型与提示词要点。',
   ].join('\n')
+}
+
+// ---- OpenDesign 官方 Media API 图生图 ----
+//
+// 官网手册 https://open-design.ai/zh/help/cloud-api/ 的接口与 OpenAI 风格 /v1/images/edits
+// 是两套不兼容协议：后者对 amr-link 返回 404，前者走上传 asset → commit → edits → 异步 task。
+// 仅当云端接口 baseUrl 命中 amr-link 且有参考图时走这条路线；t2i 与其他网关原样不动。
+
+const OPENMEDIA_HOST = 'amr-link.open-design.ai'
+const OPENMEDIA_PREFIX = '/api/v1/media'
+
+/** 这条接口 + 这次调用是否应走 OpenDesign 官方 i2i。 */
+export function isOpenMediaI2I(iface, images = []) {
+  if (!iface || iface.kind !== 'cloud') return false
+  const base = String(iface.baseUrl || '').toLowerCase()
+  if (!base.includes(OPENMEDIA_HOST)) return false
+  return Array.isArray(images) && images.length > 0
+}
+
+/** 官方接口路径固定挂在域名根的 /api/v1/media，不沿用接口的 /v1 base。 */
+function openMediaBase(baseUrl) {
+  let origin
+  try {
+    origin = new URL(String(baseUrl)).origin
+  } catch {
+    throw new Error(`OpenDesign API 地址无法解析：${baseUrl}`)
+  }
+  return origin + OPENMEDIA_PREFIX
+}
+
+/** 官方 i2i 的只读模型清单地址（预检用，不耗额度）。 */
+export function openMediaModelsUrl(baseUrl) {
+  return `${openMediaBase(baseUrl)}/models?include_audio=true`
+}
+
+function randomIdem() {
+  return `od-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+/**
+ * 走官方 Media API 完成一次参考图生图：上传 → commit → edits → 轮询 → 下载。
+ * 返回形状与 requestImages 一致，便于统一生成层无需分支处理入库。
+ */
+export async function requestOpenMediaI2I(opts, onProgress) {
+  const {
+    baseUrl, apiKey, model, prompt, images = [], count = 1, timeoutMs = GEN_TIMEOUT_MS,
+  } = opts
+  if (!apiKey) throw new Error('密钥未配置')
+  const text = typeof prompt === 'string' ? prompt.trim() : ''
+  if (!text) throw new Error('提示词不能为空')
+  if (!Array.isArray(images) || !images.length) throw new Error('官方图生图需要至少 1 张参考图')
+  if (images.length > MAX_REFERENCES) throw new Error(`参考图最多 ${MAX_REFERENCES} 张`)
+
+  const root = openMediaBase(baseUrl)
+  const trans = (label) => { try { const r = onProgress?.(label); if (r && typeof r.then === 'function') r.catch(() => {}) } catch { /* 进度失败不阻断 */ } }
+
+  async function call(pathname, init = {}) {
+    const headers = { Authorization: `Bearer ${apiKey}`, ...(init.headers || {}) }
+    let res
+    try {
+      res = await fetch(root + pathname, {
+        ...init, headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (err) {
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw new Error('官方 i2i 请求超时')
+      throw new Error(`官方 i2i 网络错误：${err?.message || err}`)
+    }
+    const bodyText = await res.text()
+    if (!res.ok) throw new Error(mapHttpError(res.status, '/images/edits', bodyText))
+    try {
+      return JSON.parse(bodyText)
+    } catch {
+      throw new Error(`官方 i2i 响应不是 JSON：${bodyText.slice(0, 200)}`)
+    }
+  }
+
+  // 1) 逐张上传参考图：申请 → PUT → commit
+  trans(`上传参考图到 OpenDesign（${images.length} 张）…`)
+  const assetIds = []
+  for (const [i, img] of images.entries()) {
+    const bytes = Buffer.isBuffer(img.bytes) ? img.bytes : Buffer.from(img.bytes)
+    const mime = img.mime || mimeForName(img.name)
+    const up = await call('/uploads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mime_type: mime, size_bytes: bytes.length }),
+    })
+    const assetId = up?.asset_id
+    const uploadUrl = up?.upload_url
+    if (!assetId || !uploadUrl) throw new Error(`参考图 ${i + 1} 上传申请缺少 asset_id/upload_url`)
+
+    let put
+    try {
+      put = await fetch(uploadUrl, {
+        method: 'PUT', headers: { 'Content-Type': mime }, body: bytes,
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (err) {
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw new Error(`参考图 ${i + 1} 上传超时`)
+      throw new Error(`参考图 ${i + 1} 上传失败：${err?.message || err}`)
+    }
+    if (!put.ok) throw new Error(`参考图 ${i + 1} 上传失败（HTTP ${put.status}）`)
+
+    const cm = await call(`/uploads/${assetId}/commit`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    })
+    if (cm?.status !== 'ready') throw new Error(`参考图 ${i + 1} 提交未完成（status=${cm?.status || '未知'}）`)
+    assetIds.push(assetId)
+  }
+
+  // 2) 每张成品一个任务（不同幂等键），收集 task_id
+  const n = Math.min(MAX_COUNT, Math.max(1, Math.round(Number(count) || 1)))
+  trans(`提交官方 i2i（${n} 张）…`)
+  const taskIds = []
+  for (let i = 0; i < n; i++) {
+    const ed = await call('/images/edits', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': randomIdem() },
+      body: JSON.stringify({ model, prompt: text, images: assetIds }),
+    })
+    if (!ed?.task_id) throw new Error(`官方 i2i 提交未返回 task_id：${JSON.stringify(ed).slice(0, 200)}`)
+    taskIds.push(ed.task_id)
+  }
+
+  // 3) 轮询任务到终态，下载成品
+  trans('等待官方 i2i 生成…')
+  const results = []
+  const deadline = Date.now() + timeoutMs
+  for (const taskId of taskIds) {
+    let final = null
+    while (Date.now() < deadline) {
+      const t = await call(`/images/tasks/${taskId}`)
+      const st = t?.status
+      if (st === 'succeeded') { final = t; break }
+      if (st === 'failed' || st === 'cancelled') {
+        throw new Error(`官方 i2i 任务 ${taskId} ${st}：${JSON.stringify(t).slice(0, 300)}`)
+      }
+      await new Promise((res) => setTimeout(res, 3000))
+    }
+    if (!final) throw new Error(`官方 i2i 任务 ${taskId} 轮询超时（${Math.round(timeoutMs / 1000)}s）`)
+    const assets = Array.isArray(final.assets) ? final.assets : []
+    if (!assets.length) throw new Error(`官方 i2i 任务 ${taskId} 成功后没有 assets`)
+    for (const a of assets) {
+      if (!a?.url) continue
+      results.push(await downloadImage(a.url, timeoutMs))
+    }
+  }
+  if (!results.length) throw new Error('官方 i2i 没有可下载的成品')
+
+  return {
+    endpoint: 'openmedia:/images/edits',
+    requestedSize: validateSize(opts.size),
+    results: results.map((bytes) => ({ bytes, mode: 'url' })),
+    usage: null,
+    warnings: ['官方 Media API 出图尺寸由模型决定，未做裁切'],
+    model,
+    prompt: text,
+    count: n,
+  }
 }

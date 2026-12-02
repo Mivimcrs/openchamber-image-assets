@@ -16,7 +16,7 @@ import { checkKey, sniffImage, modelsInclude, pickImageModels } from './shared/�
 import { ensureLibrary, saveAsset, findAsset, cacheReference, insideLibrary } from './shared/资产库.js'
 import { readSettings, resolveInterface, describeInterfaces, KIND_LABEL, libraryRoot } from './shared/配置.js'
 import { resolveApiKey } from './shared/密钥.js'
-import { generateWithInterface, describeRoute } from './shared/统一生成.js'
+import { generateWithInterface, describeRoute, modelCatalogUrl } from './shared/统一生成.js'
 import { failureReport, fetchModels, validateSize, mimeForName, MAX_REFERENCES, MAX_COUNT } from './shared/生成.js'
 import { comfyStats } from './shared/ComfyUI.js'
 import { describeTemplate, SLOTS, SLOT_LABEL } from './shared/工作流.js'
@@ -36,11 +36,12 @@ function libRoot() {
 
 // ---- 模型预检（只读，不耗生成额度）----
 
-async function assertModelAvailable({ iface, apiKey, model }) {
+async function assertModelAvailable({ iface, apiKey, model, images = [] }) {
   if (iface.kind === 'local') return { warning: '' } // 本地模型名由模板决定，不预检
   let payload
+  const catalogUrl = modelCatalogUrl(iface, images)
   try {
-    payload = await fetchModels({ baseUrl: iface.baseUrl, apiKey })
+    payload = await fetchModels({ baseUrl: iface.baseUrl, apiKey, url: catalogUrl })
   } catch (err) {
     return { warning: `${err.message}，跳过预检直接尝试生成` }
   }
@@ -176,7 +177,7 @@ async function commonGenerate(input, context, ctx, { slot = '', progress } = {})
   } else {
     await progress?.(`本地工作流：${iface.baseUrl}`)
   }
-  const pre = await assertModelAvailable({ iface, apiKey: resolved.key, model })
+  const pre = await assertModelAvailable({ iface, apiKey: resolved.key, model, images: refs })
 
   let out
   try {
